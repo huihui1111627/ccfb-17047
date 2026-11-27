@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>中药煎药调用链分析</title>
+<style>
+  :root {
+    --bg:#0f1420; --panel:#171e2e; --line:#26304a; --txt:#e6ebf5; --muted:#8a97b3;
+    --crit:#ff5d73; --svc:#4aa3ff; --queue:#f2b134; --waste:#a06bff; --idle:#46506b;
+    --ok:#37d39b; --warn:#f2b134; --bad:#ff5d73;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--txt);
+    font:14px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",sans-serif; }
+  header { padding:16px 24px; border-bottom:1px solid var(--line); display:flex;
+    align-items:baseline; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .wrap { padding:20px 24px; display:grid; grid-template-columns:340px 1fr; gap:20px; }
+  @media (max-width:980px){ .wrap{ grid-template-columns:1fr; } }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:16px; }
+  .card h2 { font-size:14px; margin:0 0 12px; color:var(--muted); font-weight:600;
+    text-transform:uppercase; letter-spacing:.05em; }
+  select,input,button { background:#0d1320; color:var(--txt); border:1px solid var(--line);
+    border-radius:6px; padding:7px 10px; font-size:13px; }
+  button { cursor:pointer; }
+  button:hover { border-color:var(--svc); }
+  .row { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:12px; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  td.num,th.num { text-align:right; font-variant-numeric:tabular-nums; }
+  .rank-1 { color:var(--crit); font-weight:700; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:99px; font-size:11px; }
+  .pill.high { background:rgba(55,211,155,.15); color:var(--ok); }
+  .pill.medium { background:rgba(242,177,52,.15); color:var(--warn); }
+  .pill.low { background:rgba(255,93,115,.15); color:var(--bad); }
+  /* gantt */
+  .gantt { position:relative; margin-top:8px; }
+  .gline { display:grid; grid-template-columns:120px 1fr; align-items:center;
+    height:30px; gap:10px; }
+  .glabel { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .gtrack { position:relative; height:20px; background:#0d1320; border-radius:4px; }
+  .gblock { position:absolute; top:2px; height:16px; border-radius:3px; min-width:2px; }
+  .gblock.service { background:var(--svc); }
+  .gblock.queue { background:var(--queue); }
+  .gblock.waste { background:var(--waste); }
+  .gblock.idle { background:var(--idle); }
+  .gblock.critical { box-shadow:0 0 0 2px var(--crit) inset; }
+  .legend { display:flex; gap:14px; flex-wrap:wrap; margin:10px 0; font-size:12px; color:var(--muted); }
+  .legend i { display:inline-block; width:12px; height:12px; border-radius:3px; margin-right:5px; vertical-align:-1px; }
+  .trace-item { padding:7px 8px; border-radius:6px; cursor:pointer; font-size:12px;
+    display:flex; justify-content:space-between; gap:6px; }
+  .trace-item:hover { background:#0d1320; }
+  .trace-item.active { background:#10233d; color:var(--svc); }
+  .muted { color:var(--muted); }
+  .bar { height:6px; background:#0d1320; border-radius:3px; overflow:hidden; margin-top:3px; }
+  .bar > i { display:block; height:100%; background:var(--svc); }
+  .bar > i.crit { background:var(--crit); }
+  .svc-row.hidden { opacity:.45; }
+  .delta-up { color:var(--bad); } .delta-down { color:var(--ok); }
+  .conf-banner { padding:8px 12px; border-radius:8px; margin-bottom:12px; font-size:13px; }
+  .conf-banner.low { background:rgba(255,93,115,.12); border:1px solid rgba(255,93,115,.4); }
+  .conf-banner.medium { background:rgba(242,177,52,.12); border:1px solid rgba(242,177,52,.4); }
+  .conf-banner.high { background:rgba(55,211,155,.1); border:1px solid rgba(55,211,155,.35); }
+  code { background:#0d1320; padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>中药煎药 · 调用链关键路径分析</h1>
+  <span class="sub">高亮 = 决定总耗时的关键片段 · 并行分支与重试浪费单列</span>
+</header>
+
+<div class="wrap">
+  <div>
+    <div class="card" style="margin-bottom:16px">
+      <h2>汇总视角</h2>
+      <div class="row">
+        <select id="period"></select>
+        <select id="urgency">
+          <option value="">全部加急等级</option>
+          <option value="emergency">急诊 emergency</option>
+          <option value="normal">普通 normal</option>
+        </select>
+      </div>
+      <div id="summary"></div>
+      <h2 style="margin-top:18px">最拖后腿服务排名</h2>
+      <table id="ranking">
+        <thead><tr><th>服务</th><th class="num">关键耗时</th><th class="num">排队</th>
+          <th class="num">重试浪费</th><th class="num">快一倍可省</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+
+    <div class="card">
+      <h2>时间段对比</h2>
+      <div class="row">
+        <select id="before"></select>
+        <select id="after"></select>
+      </div>
+      <button id="compareBtn">对比两个时间段</button>
+      <table id="compare" style="margin-top:10px">
+        <thead><tr><th>服务</th><th class="num">前</th><th class="num">后</th><th class="num">变化</th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>单条链详情 <span class="muted" id="traceTitle"></span></h2>
+    <div id="confBanner"></div>
+    <div class="legend">
+      <span><i style="background:var(--svc)"></i>服务处理</span>
+      <span><i style="background:var(--queue)"></i>消息排队</span>
+      <span><i style="background:var(--waste)"></i>重试浪费</span>
+      <span><i style="background:var(--idle)"></i>空闲等待</span>
+      <span><i style="background:transparent;box-shadow:0 0 0 2px var(--crit) inset"></i>关键路径</span>
+    </div>
+    <div id="gantt" class="gantt"></div>
+
+    <h2 style="margin-top:22px">该链各服务耗时归因</h2>
+    <table id="svcTable">
+      <thead><tr><th>服务</th><th class="num">关键工作</th><th class="num">并行(不挡路)</th>
+        <th class="num">关键排队</th><th class="num">重试浪费</th><th class="num">调用次数</th></tr></thead>
+      <tbody></tbody>
+    </table>
+
+    <h2 style="margin-top:22px">链样本（点击打开）</h2>
+    <div id="traceList" style="max-height:260px;overflow:auto"></div>
+  </div>
+</div>
+
+<script>
+const $ = s => document.querySelector(s);
+let buckets = [], currentTrace = null;
+const ms = v => v == null ? "-" : (v >= 1000 ? (v/1000).toFixed(2)+"s" : v+"ms");
+const kindClass = k => ({service:"service",queue:"queue",waste:"waste",idle:"idle"}[k] || "service");
+
+async function getJSON(u){ const r = await fetch(u); if(!r.ok) return null; return r.json(); }
+
+async function loadBuckets(){
+  buckets = await getJSON("/api/buckets") || [];
+  const periods = [...new Set(buckets.map(b=>b.period))].sort();
+  for (const id of ["period","before","after"]) {
+    const sel = $("#"+id); sel.innerHTML = "";
+    periods.forEach(p=>{ const o=document.createElement("option"); o.value=p; o.textContent=p; sel.appendChild(o); });
+  }
+  if (periods.length>1){ $("#after").selectedIndex = Math.min(1, periods.length-1); }
+  renderRanking();
+  loadSamples();
+}
+
+async function renderRanking(){
+  const period = $("#period").value, urgency = $("#urgency").value;
+  const q = new URLSearchParams({period, urgency});
+  const b = await getJSON("/api/ranking?"+q.toString());
+  if(!b) return;
+  $("#summary").innerHTML =
+    `<div class="muted">链数 <b>${b.chain_count}</b> · 完整 <b>${b.complete_chains}</b> ·
+     总耗时 <b>${ms(b.duration_ms)}</b> · 关键路径合计 <b>${ms(b.critical_path_ms)}</b></div>`;
+  const tb = $("#ranking tbody"); tb.innerHTML="";
+  b.ranked.forEach((r,i)=>{
+    const tr = document.createElement("tr");
+    if(i===0) tr.classList.add("rank-1");
+    tr.innerHTML = `<td>${r.service}</td>
+      <td class="num">${ms(r.critical_ms + r.queue_critical_ms + r.retry_waste_critical_ms)}</td>
+      <td class="num">${ms(r.queue_critical_ms)}</td>
+      <td class="num">${ms(r.retry_waste_ms)}</td>
+      <td class="num">${ms(r.speedup_2x_ms)}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function loadSamples(){
+  const period=$("#period").value, urgency=$("#urgency").value;
+  const q = new URLSearchParams({period, urgency});
+  const data = await getJSON("/api/samples?"+q.toString());
+  const list = $("#traceList"); list.innerHTML="";
+  (data?.ids||[]).forEach(id=>{
+    const d=document.createElement("div"); d.className="trace-item"; d.textContent=id;
+    d.onclick=()=>openTrace(id, d);
+    list.appendChild(d);
+  });
+}
+
+async function openTrace(id, el){
+  const r = await getJSON("/api/trace?id="+encodeURIComponent(id));
+  if(!r) return;
+  currentTrace = r;
+  $("#traceTitle").textContent = id + " · " + (r.urgency||"");
+  document.querySelectorAll(".trace-item").forEach(x=>x.classList.remove("active"));
+  if(el) el.classList.add("active");
+  renderConf(r); renderGantt(r); renderSvc(r);
+}
+
+function renderConf(r){
+  const c = r.confidence, complete = r.complete;
+  const banner = $("#confBanner");
+  const label = {high:"高可信",medium:"中等可信（数据有告警）",low:"低可信（链不完整，结论谨慎参考）"}[c] || c;
+  banner.className = "conf-banner " + c;
+  const issues = (r.issues||[]).map(i=>i.message).join("；");
+  banner.innerHTML = `<b>${complete ? "链完整" : "链不完整"} · ${label}</b>` +
+    (issues ? `<div class="muted" style="margin-top:4px">${issues}</div>` : "");
+}
+
+function renderGantt(r){
+  const g = $("#gantt"); g.innerHTML="";
+  const start = r.start_ms, span = Math.max(1, r.end_ms - r.start_ms);
+  // group blocks by owning span label
+  const rows = new Map();
+  r.blocks.forEach(b=>{
+    const key = b.span_id ? (b.step || b.service) : (b.message_id ? ("排队 "+b.message_id) : "空闲");
+    if(!rows.has(key)) rows.set(key, {label:(b.step||b.service||"queue")+" "+(b.span_id||""), blocks:[]});
+    rows.get(key).blocks.push(b);
+  });
+  rows.forEach(row=>{
+    const line=document.createElement("div"); line.className="gline";
+    const lab=document.createElement("div"); lab.className="glabel"; lab.title=row.label; lab.textContent=row.label;
+    const track=document.createElement("div"); track.className="gtrack";
+    row.blocks.forEach(b=>{
+      const d=document.createElement("div");
+      d.className = "gblock " + kindClass(b.kind) + (b.critical?" critical":"");
+      d.style.left = ((b.start_ms-start)/span*100)+"%";
+      d.style.width = Math.max(0.5,(b.end_ms-b.start_ms)/span*100)+"%";
+      d.title = `${b.kind} ${b.service} ${ms(b.end_ms-b.start_ms)}${b.critical?" [关键]":""}`;
+      track.appendChild(d);
+    });
+    line.append(lab, track); g.appendChild(line);
+  });
+}
+
+function renderSvc(r){
+  const tb = $("#svcTable tbody"); tb.innerHTML="";
+  const rows = [...r.services].sort((a,b)=>
+    (b.critical_ms+b.queue_critical_ms) - (a.critical_ms+a.queue_critical_ms));
+  rows.forEach(s=>{
+    const onCrit = s.critical_ms + s.queue_critical_ms;
+    const tr=document.createElement("tr");
+    tr.className = onCrit>0 ? "" : "svc-row hidden";
+    tr.innerHTML = `<td>${s.service} <span class="muted">${s.step||""}</span></td>
+      <td class="num">${ms(s.critical_ms)}<div class="bar"><i class="${s.critical_ms>0?'crit':''}" style="width:${Math.min(100,s.critical_ms/Math.max(1,r.critical_path_ms)*100)}%"></i></div></td>
+      <td class="num">${ms(s.parallel_ms)}</td>
+      <td class="num">${ms(s.queue_critical_ms)}</td>
+      <td class="num">${ms(s.retry_waste_ms)}</td>
+      <td class="num">${s.critical_calls}/${s.calls} 关键</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+async function renderCompare(){
+  const before=$("#before").value, after=$("#after").value, urgency=$("#urgency").value;
+  const q = new URLSearchParams({before, after, urgency});
+  const c = await getJSON("/api/compare?"+q.toString());
+  const tb=$("#compare tbody"); tb.innerHTML="";
+  if(!c) return;
+  c.changes.slice(0,15).forEach(ch=>{
+    const tr=document.createElement("tr");
+    const cls = ch.delta_ms>0 ? "delta-up" : (ch.delta_ms<0 ? "delta-down" : "muted");
+    const sign = ch.delta_ms>0 ? "▲" : (ch.delta_ms<0 ? "▼" : "");
+    tr.innerHTML = `<td>${ch.service}</td><td class="num">${ms(ch.before_critical_ms)}</td>
+      <td class="num">${ms(ch.after_critical_ms)}</td>
+      <td class="num ${cls}">${sign} ${ms(Math.abs(ch.delta_ms))}</td>`;
+    tb.appendChild(tr);
+  });
+}
+
+$("#period").onchange = ()=>{ renderRanking(); loadSamples(); };
+$("#urgency").onchange = ()=>{ renderRanking(); loadSamples(); };
+$("#compareBtn").onclick = renderCompare;
+loadBuckets();
+</script>
+</body>
+</html>
